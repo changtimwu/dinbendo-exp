@@ -1,0 +1,403 @@
+openapi: 3.1.0
+info:
+  title: DinBenDon Browser API
+  version: 1.0.0
+  description: |
+    Read-only JSON API over the DinBenDon Browser shop/menu dataset.
+
+    No authentication is required. Successful list responses use
+    `{ data, pagination }`; errors use `{ error: { code, message } }`.
+    Delivery-area and service-type filters are exact matches.
+servers:
+  - url: https://dinbendon.itsi.xyz
+    description: Production
+paths:
+  /api/v1/shops:
+    get:
+      operationId: listShops
+      summary: Search shops
+      parameters:
+        - name: q
+          in: query
+          description: Keyword matched against shop name or address.
+          schema: { type: string, maxLength: 200 }
+          example: 炒飯
+        - name: area
+          in: query
+          description: Exact delivery-area name.
+          schema: { type: string, maxLength: 200 }
+          example: 台北市內湖區
+        - name: service_type
+          in: query
+          description: Exact service type, such as 便當, 中式, 麵食, 飲料, 小吃, 日式, 甜點, 南洋, or 西式.
+          schema: { type: string, maxLength: 200 }
+          example: 便當
+        - name: source
+          in: query
+          schema: { type: string, enum: [dinbendon, gmaps] }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Matching shops.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/ShopSummary' }
+                  pagination: { $ref: '#/components/schemas/Pagination' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/shops/{id}:
+    get:
+      operationId: getShop
+      summary: Get shop detail and menu
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+          example: 201304
+      responses:
+        '200':
+          description: Shop detail.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/ShopDetail' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/products:
+    get:
+      operationId: listProducts
+      summary: Search menu products and priced variations
+      description: |
+        Each result is one product variation (or a product with no variation).
+        Keywords are OR-matched against product names.
+      parameters:
+        - name: keywords
+          in: query
+          description: Up to five comma-separated product keywords. `q` is accepted as an alias.
+          schema: { type: string, maxLength: 500 }
+          example: 炒飯,小籠包
+        - name: q
+          in: query
+          description: Alias for keywords.
+          schema: { type: string, maxLength: 500 }
+        - name: area
+          in: query
+          description: Exact delivery-area name.
+          schema: { type: string, maxLength: 200 }
+          example: 台北市內湖區
+        - name: service_type
+          in: query
+          schema: { type: string, maxLength: 200 }
+          example: 便當
+        - name: min_price
+          in: query
+          schema: { type: number, minimum: 0, maximum: 1000000 }
+        - name: max_price
+          in: query
+          schema: { type: number, minimum: 0, maximum: 1000000 }
+          example: 100
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [price_asc, price_desc, newest, relevance]
+            default: relevance
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Matching product variations.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Product' }
+                  pagination: { $ref: '#/components/schemas/Pagination' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/ask:
+    get:
+      operationId: ask
+      summary: Natural-language shop or product search
+      description: |
+        Parses a Chinese, English, or mixed-language query into a structured
+        intent, optionally geocodes a landmark, and searches within 1.5 km
+        when a landmark resolves.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 500 }
+          examples:
+            landmark: { value: 古亭站附近的炒飯 }
+            english: { value: fried rice near Taipei 101 }
+            price: { value: 便當 in 內湖 under 100 }
+      responses:
+        '200':
+          description: Parsed intent and search results.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/AskResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '502':
+          description: The model could not parse the query.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/healthz:
+    get:
+      operationId: healthCheck
+      summary: Database sanity check
+      responses:
+        '200':
+          description: Service and database are reachable.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, shops]
+                properties:
+                  ok: { type: boolean, example: true }
+                  shops: { type: integer, minimum: 0 }
+        '500': { $ref: '#/components/responses/InternalError' }
+components:
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    Offset:
+      name: offset
+      in: query
+      schema: { type: integer, minimum: 0, maximum: 100000, default: 0 }
+  responses:
+    BadRequest:
+      description: Invalid request parameter.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Resource not found.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InternalError:
+      description: Internal server error.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, example: invalid_parameter }
+            message: { type: string }
+    Pagination:
+      type: object
+      required: [limit, offset, total, has_more]
+      properties:
+        limit: { type: integer }
+        offset: { type: integer }
+        total: { type: integer }
+        has_more: { type: boolean }
+    ShopSummary:
+      type: object
+      required: [id, name, source, types, url]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        source: { type: string, enum: [dinbendon, gmaps] }
+        address: { type: [string, 'null'] }
+        tel_no: { type: [string, 'null'] }
+        owner_name: { type: [string, 'null'] }
+        last_modified_date: { type: [string, 'null'] }
+        lat: { type: [number, 'null'] }
+        lng: { type: [number, 'null'] }
+        image_count: { type: integer }
+        rating: { type: [number, 'null'] }
+        rating_count: { type: [integer, 'null'] }
+        types:
+          type: array
+          items: { type: string }
+        distance_km: { type: number }
+        url: { type: string, example: /shop/201304 }
+    Variation:
+      type: object
+      required: [id, api_id, name, price, position]
+      properties:
+        id: { type: integer }
+        api_id: { type: [integer, 'null'] }
+        name: { type: [string, 'null'] }
+        price: { type: [number, 'null'], description: Price in TWD when known. }
+        position: { type: integer }
+    MenuProduct:
+      type: object
+      required: [id, api_id, name, position, variations]
+      properties:
+        id: { type: integer }
+        api_id: { type: [integer, 'null'] }
+        name: { type: [string, 'null'] }
+        position: { type: integer }
+        image_url: { type: [string, 'null'], format: uri }
+        image_thumbnail_url: { type: [string, 'null'], format: uri }
+        variations:
+          type: array
+          items: { $ref: '#/components/schemas/Variation' }
+    MenuCategory:
+      type: object
+      required: [id, name, position, products]
+      properties:
+        id: { type: integer }
+        name: { type: [string, 'null'] }
+        position: { type: integer }
+        products:
+          type: array
+          items: { $ref: '#/components/schemas/MenuProduct' }
+    ShopDetail:
+      type: object
+      required: [id, source, name, delivery_areas, service_types, categories, html_url]
+      properties:
+        id: { type: integer }
+        source: { type: string, enum: [dinbendon, gmaps] }
+        external_id: { type: [string, 'null'] }
+        name: { type: string }
+        description: { type: [string, 'null'] }
+        url: { type: [string, 'null'] }
+        tel_no: { type: [string, 'null'] }
+        fax_no: { type: [string, 'null'] }
+        address: { type: [string, 'null'] }
+        lat: { type: [number, 'null'] }
+        lng: { type: [number, 'null'] }
+        last_modified_date: { type: [string, 'null'] }
+        owner_name: { type: [string, 'null'] }
+        notice: { type: [string, 'null'] }
+        public_notice: { type: [string, 'null'] }
+        rating: { type: [number, 'null'] }
+        rating_count: { type: [integer, 'null'] }
+        price_level: { type: [integer, 'null'] }
+        opening_hours: {}
+        types:
+          type: array
+          items: { type: string }
+        delivery_areas:
+          type: array
+          items: { type: string }
+        service_types:
+          type: array
+          items: { type: string }
+        categories:
+          type: array
+          items: { $ref: '#/components/schemas/MenuCategory' }
+        html_url: { type: string, example: /shop/201304 }
+        official_url: { type: [string, 'null'], format: uri }
+    Product:
+      type: object
+      required: [product_id, name, variation, price, shop]
+      properties:
+        product_id: { type: integer }
+        product_api_id: { type: [integer, 'null'] }
+        name: { type: [string, 'null'] }
+        category: { type: [string, 'null'] }
+        variation:
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [id, api_id, name, price]
+              properties:
+                id: { type: integer }
+                api_id: { type: [integer, 'null'] }
+                name: { type: [string, 'null'] }
+                price: { type: [number, 'null'] }
+        price: { type: [number, 'null'], description: Price in TWD when known. }
+        image_url: { type: [string, 'null'], format: uri }
+        image_thumbnail_url: { type: [string, 'null'], format: uri }
+        shop:
+          type: object
+          required: [id, name, url]
+          properties:
+            id: { type: integer }
+            name: { type: string }
+            address: { type: [string, 'null'] }
+            tel_no: { type: [string, 'null'] }
+            lat: { type: [number, 'null'] }
+            lng: { type: [number, 'null'] }
+            url: { type: string }
+        distance_km: { type: number }
+    ParsedIntent:
+      type: object
+      required: [item_keywords, area, near_landmark, service_type, sort_by, max_price, result_grain, limit, rationale]
+      properties:
+        item_keywords:
+          type: array
+          items: { type: string }
+        area: { type: [string, 'null'] }
+        near_landmark: { type: [string, 'null'] }
+        service_type: { type: [string, 'null'] }
+        sort_by: { type: string, enum: [price_asc, price_desc, newest, relevance] }
+        max_price: { type: [number, 'null'] }
+        result_grain: { type: string, enum: [product, shop] }
+        limit: { type: number }
+        rationale: { type: string }
+    AskResult:
+      type: object
+      required: [query, intent, landmark, result_grain, results, warnings, timings_ms]
+      properties:
+        query: { type: string }
+        intent: { $ref: '#/components/schemas/ParsedIntent' }
+        landmark:
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [query, display_name, lat, lng, radius_km]
+              properties:
+                query: { type: [string, 'null'] }
+                display_name: { type: string }
+                lat: { type: number }
+                lng: { type: number }
+                radius_km: { type: number }
+        result_grain: { type: string, enum: [product, shop] }
+        results:
+          type: array
+          items:
+            oneOf:
+              - { $ref: '#/components/schemas/Product' }
+              - { $ref: '#/components/schemas/ShopSummary' }
+        nearby_gmaps_shops:
+          type: array
+          items: { $ref: '#/components/schemas/ShopSummary' }
+        warnings:
+          type: array
+          items: { type: string }
+        timings_ms:
+          type: object
+          required: [parse_intent, geocode, query, total]
+          properties:
+            parse_intent: { type: number }
+            geocode: { type: number }
+            query: { type: number }
+            total: { type: number }

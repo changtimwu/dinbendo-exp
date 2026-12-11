@@ -91,6 +91,23 @@ Cloudflare Worker (in [`worker/`](worker/)) backed by a D1 database.
   as 菜單照片 or 產品照片 using the heuristic from [`stats.md`](stats.md).
 - `/healthz` — JSON sanity check.
 
+### JSON API
+
+The worker also exposes a read-only, unauthenticated JSON API. The full
+contract is in [`worker/openapi.yaml`](worker/openapi.yaml).
+
+```text
+GET /api/v1/shops?q=炒飯&area=台北市內湖區&limit=20&offset=0
+GET /api/v1/shops/201304
+GET /api/v1/products?keywords=炒飯,小籠包&max_price=100&sort=price_asc
+GET /api/v1/ask?q=古亭站附近的炒飯
+GET /api/v1/healthz
+```
+
+List endpoints return `{ data, pagination }`; errors return
+`{ error: { code, message } }`. Delivery-area and service-type filters are
+exact matches.
+
 Sample NL queries:
 
 ```
