@@ -1,11 +1,18 @@
 // dinbendon.itsi.xyz — shop query frontend over D1.
 //
 // Routes:
-//   GET /           — search form + result list (LIKE on shop name + optional area filter)
-//   GET /shop/:id   — shop detail page with full menu
-//   GET /healthz    — DB sanity check
+//   GET /                    — search form + result list (LIKE on shop name + optional area filter)
+//   GET /ask                 — natural-language search page
+//   GET /shop/:id            — shop detail page with full menu
+//   GET /healthz             — DB sanity check
+//   GET /api/v1/shops        — JSON shop search
+//   GET /api/v1/shops/:id    — JSON shop detail with menu
+//   GET /api/v1/products     — JSON menu-product search
+//   GET /api/v1/ask          — JSON natural-language search
+//   GET /api/v1/healthz      — JSON DB sanity check
 //
-// Server-rendered HTML, no client JS. Keep it small.
+// HTML pages are server-rendered with no client JS. The JSON API is
+// read-only and unauthenticated; see worker/openapi.yaml.
 
 export interface Env {
   DB: D1Database;
@@ -35,6 +42,9 @@ export default {
     const path = url.pathname;
 
     try {
+      if (path === "/api" || path.startsWith("/api/")) {
+        return await handleApi(req, env, url);
+      }
       if (path === "/") return await renderSearch(env, url);
       if (path === "/ask") return await renderAsk(env, url);
       if (path === "/healthz") return await renderHealth(env);
@@ -43,6 +53,9 @@ export default {
       return notFound();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (path === "/api" || path.startsWith("/api/")) {
+        return apiErrorResponse(500, "internal_error", "Internal server error.");
+      }
       return new Response(`Internal error: ${escapeHtml(msg)}`, {
         status: 500,
         headers: { "content-type": "text/plain; charset=utf-8" },
@@ -79,12 +92,12 @@ async function renderSearch(env: Env, url: URL): Promise<Response> {
     const filters: string[] = [];
     const params: unknown[] = [];
     if (q) {
-      filters.push("(s.name LIKE ?1 OR s.address LIKE ?1)");
-      params.push(`%${q}%`);
+      params.push(likePattern(q));
+      filters.push(`(s.name LIKE ?${params.length} ESCAPE '\\' OR s.address LIKE ?${params.length} ESCAPE '\\')`);
     }
     if (area) {
-      filters.push("EXISTS (SELECT 1 FROM shop_sent_areas a WHERE a.shop_id = s.id AND a.area = ?2)");
       params.push(area);
+      filters.push(`EXISTS (SELECT 1 FROM shop_sent_areas a WHERE a.shop_id = s.id AND a.area = ?${params.length})`);
     }
     const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
 
@@ -465,7 +478,10 @@ async function parseIntent(env: Env, query: string): Promise<ParsedIntent> {
     sort_by: sort,
     max_price: typeof obj.max_price === "number" && isFinite(obj.max_price) ? obj.max_price : null,
     result_grain: grain,
-    limit: Math.min(Math.max(typeof obj.limit === "number" ? obj.limit : 20, 1), 50),
+    limit: Math.min(
+      Math.max(Math.floor(typeof obj.limit === "number" && isFinite(obj.limit) ? obj.limit : 20), 1),
+      50,
+    ),
     rationale: typeof obj.rationale === "string" ? obj.rationale : "",
   };
 }
@@ -548,12 +564,18 @@ function boundingBox(lat: number, lng: number, radiusKm: number): { latMin: numb
 type Near = { lat: number; lng: number; radiusKm: number };
 
 type ProductRow = {
+  product_id: number;
+  product_api_id: number | null;
+  variation_id: number | null;
+  variation_api_id: number | null;
+  variation_name: string | null;
   shop_id: number;
   shop_name: string;
   address: string | null;
   tel_no: string | null;
   category: string | null;
   product: string | null;
+  image_url: string | null;
   image_thumbnail_url: string | null;
   price: number | null;
   lat?: number | null;
@@ -568,8 +590,8 @@ async function runProductSearch(db: D1Database, intent: ParsedIntent, near: Near
   const bindings: unknown[] = [];
   const likeClauses: string[] = [];
   for (const k of kws) {
-    bindings.push(`%${k}%`);
-    likeClauses.push(`p.name LIKE ?${bindings.length}`);
+    bindings.push(likePattern(k));
+    likeClauses.push(`p.name LIKE ?${bindings.length} ESCAPE '\\'`);
   }
   const filters: string[] = [`(${likeClauses.join(" OR ")})`];
 
@@ -601,8 +623,10 @@ async function runProductSearch(db: D1Database, intent: ParsedIntent, near: Near
   const fetchLimit = near ? Math.max(intent.limit * 5, 50) : intent.limit;
 
   const sql = `
-    SELECT s.id AS shop_id, s.name AS shop_name, s.address, s.tel_no,
-           c.name AS category, p.name AS product, p.image_thumbnail_url, v.price,
+    SELECT p.id AS product_id, p.api_id AS product_api_id,
+           v.id AS variation_id, v.api_id AS variation_api_id, v.name AS variation_name,
+           s.id AS shop_id, s.name AS shop_name, s.address, s.tel_no,
+           c.name AS category, p.name AS product, p.image_url, p.image_thumbnail_url, v.price,
            s.lat, s.lng
     FROM products p
     JOIN categories c ON c.id = p.category_id
@@ -690,9 +714,13 @@ async function runShopSearch(
   if (keywords.length) {
     const parts: string[] = [];
     for (const k of keywords) {
-      bindings.push(`%${k}%`);
+      bindings.push(likePattern(k));
       const i = bindings.length;
-      parts.push(`s.name LIKE ?${i}`, `s.address LIKE ?${i}`, `s.gmaps_types_json LIKE ?${i}`);
+      parts.push(
+        `s.name LIKE ?${i} ESCAPE '\\'`,
+        `s.address LIKE ?${i} ESCAPE '\\'`,
+        `s.gmaps_types_json LIKE ?${i} ESCAPE '\\'`,
+      );
     }
     filters.push(`(${parts.join(" OR ")})`);
   }
@@ -905,6 +933,617 @@ async function renderHealth(env: Env): Promise<Response> {
   return new Response(JSON.stringify({ ok: true, shops: r?.n ?? 0 }), {
     headers: { "content-type": "application/json; charset=utf-8" },
   });
+}
+
+// ─────────── JSON API (/api/v1) ───────────
+
+class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+const API_CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, OPTIONS",
+  "access-control-allow-headers": "Accept, Content-Type",
+  "access-control-max-age": "86400",
+};
+
+function jsonResponse(body: unknown, status = 200, cacheControl = "public, max-age=60"): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...API_CORS_HEADERS,
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": cacheControl,
+    },
+  });
+}
+
+function apiErrorResponse(status: number, code: string, message: string): Response {
+  return jsonResponse({ error: { code, message } }, status, "no-store");
+}
+
+function likePattern(value: string): string {
+  return `%${value.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+}
+
+function optionalParam(url: URL, name: string, maxLength = 200): string | null {
+  const value = (url.searchParams.get(name) ?? "").trim();
+  if (!value) return null;
+  if (value.length > maxLength) {
+    throw new ApiError(400, "invalid_parameter", `${name} must be at most ${maxLength} characters.`);
+  }
+  return value;
+}
+
+function integerParam(
+  url: URL,
+  name: string,
+  defaultValue: number,
+  min: number,
+  max: number,
+): number {
+  const raw = url.searchParams.get(name);
+  if (raw === null || raw.trim() === "") return defaultValue;
+  if (!/^-?\d+$/.test(raw.trim())) {
+    throw new ApiError(400, "invalid_parameter", `${name} must be an integer.`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new ApiError(400, "invalid_parameter", `${name} must be between ${min} and ${max}.`);
+  }
+  return value;
+}
+
+function paginationParams(url: URL): { limit: number; offset: number } {
+  return {
+    limit: integerParam(url, "limit", 50, 1, 200),
+    offset: integerParam(url, "offset", 0, 0, 100_000),
+  };
+}
+
+function priceParam(url: URL, name: string): number | null {
+  const raw = url.searchParams.get(name);
+  if (raw === null || raw.trim() === "") return null;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0 || value > 1_000_000) {
+    throw new ApiError(400, "invalid_parameter", `${name} must be a number between 0 and 1000000.`);
+  }
+  return value;
+}
+
+function enumParam<T extends string>(
+  url: URL,
+  name: string,
+  allowed: readonly T[],
+  defaultValue: T | null,
+): T | null {
+  const value = optionalParam(url, name, 50);
+  if (value === null) return defaultValue;
+  if (!(allowed as readonly string[]).includes(value)) {
+    throw new ApiError(
+      400,
+      "invalid_parameter",
+      `${name} must be one of: ${allowed.join(", ")}.`,
+    );
+  }
+  return value as T;
+}
+
+function paginationBody(limit: number, offset: number, total: number) {
+  return {
+    limit,
+    offset,
+    total,
+    has_more: offset + limit < total,
+  };
+}
+
+function parseJsonValue(value: string | null): unknown {
+  if (!value) return null;
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+function parseStringArray(value: string | null): string[] {
+  const parsed = parseJsonValue(value);
+  return Array.isArray(parsed)
+    ? parsed.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+function absoluteDinbendonUrl(value: string | null): string | null {
+  if (!value) return null;
+  if (/^https?:\/\//i.test(value)) return value;
+  return `https://dinbendon.net${value.startsWith("/") ? "" : "/"}${value}`;
+}
+
+function serializeShopSummary(row: ShopRow) {
+  return {
+    id: row.id,
+    name: row.name,
+    source: row.source,
+    address: row.address,
+    tel_no: row.tel_no,
+    owner_name: row.owner_name,
+    last_modified_date: row.last_modified_date,
+    lat: row.lat ?? null,
+    lng: row.lng ?? null,
+    image_count: row.img_count,
+    rating: row.rating,
+    rating_count: row.rating_count,
+    types: parseStringArray(row.gmaps_types_json),
+    ...(row.dist_km === undefined ? {} : { distance_km: row.dist_km }),
+    url: `/shop/${row.id}`,
+  };
+}
+
+function serializeProductRow(row: ProductRow) {
+  return {
+    product_id: row.product_id,
+    product_api_id: row.product_api_id,
+    name: row.product,
+    category: row.category,
+    variation: row.variation_id === null
+      ? null
+      : {
+          id: row.variation_id,
+          api_id: row.variation_api_id,
+          name: row.variation_name,
+          price: row.price,
+        },
+    price: row.price,
+    image_url: absoluteDinbendonUrl(row.image_url),
+    image_thumbnail_url: absoluteDinbendonUrl(row.image_thumbnail_url),
+    shop: {
+      id: row.shop_id,
+      name: row.shop_name,
+      address: row.address,
+      tel_no: row.tel_no,
+      lat: row.lat ?? null,
+      lng: row.lng ?? null,
+      url: `/shop/${row.shop_id}`,
+    },
+    ...(row.dist_km === undefined ? {} : { distance_km: row.dist_km }),
+  };
+}
+
+async function apiListShops(env: Env, url: URL): Promise<Response> {
+  const q = optionalParam(url, "q");
+  const area = optionalParam(url, "area");
+  const serviceType = optionalParam(url, "service_type");
+  const source = enumParam(url, "source", ["dinbendon", "gmaps"] as const, null);
+  const { limit, offset } = paginationParams(url);
+
+  const filters: string[] = [];
+  const bindings: unknown[] = [];
+  if (q) {
+    bindings.push(likePattern(q));
+    const i = bindings.length;
+    filters.push(`(s.name LIKE ?${i} ESCAPE '\\' OR s.address LIKE ?${i} ESCAPE '\\')`);
+  }
+  if (area) {
+    bindings.push(area);
+    filters.push(
+      `EXISTS (SELECT 1 FROM shop_sent_areas a WHERE a.shop_id = s.id AND a.area = ?${bindings.length})`,
+    );
+  }
+  if (serviceType) {
+    bindings.push(serviceType);
+    filters.push(
+      `EXISTS (SELECT 1 FROM shop_service_types t WHERE t.shop_id = s.id AND t.service_type = ?${bindings.length})`,
+    );
+  }
+  if (source) {
+    bindings.push(source);
+    filters.push(`s.source = ?${bindings.length}`);
+  }
+  const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
+
+  const count = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM shops s ${where}`,
+  ).bind(...bindings).first<{ n: number }>();
+  const total = count?.n ?? 0;
+
+  const result = await env.DB.prepare(
+    `SELECT s.id, s.name, s.address, s.tel_no, s.owner_name, s.last_modified_date,
+            s.lat, s.lng, s.source, s.rating, s.rating_count, s.gmaps_types_json,
+            COALESCE((SELECT COUNT(*) FROM products p JOIN categories c ON c.id = p.category_id
+                      WHERE c.shop_id = s.id AND p.image_url IS NOT NULL), 0) AS img_count
+     FROM shops s
+     ${where}
+     ORDER BY s.last_modified_date DESC NULLS LAST, s.id DESC
+     LIMIT ?${bindings.length + 1} OFFSET ?${bindings.length + 2}`,
+  ).bind(...bindings, limit, offset).all<ShopRow>();
+
+  return jsonResponse({
+    data: (result.results ?? []).map(serializeShopSummary),
+    pagination: paginationBody(limit, offset, total),
+  });
+}
+
+async function apiGetShop(env: Env, id: number): Promise<Response> {
+  type ShopDetailRow = {
+    id: number;
+    source: string;
+    external_id: string | null;
+    name: string;
+    description: string | null;
+    url: string | null;
+    tel_no: string | null;
+    fax_no: string | null;
+    address: string | null;
+    lat: number | null;
+    lng: number | null;
+    last_modified_date: string | null;
+    owner_name: string | null;
+    notice: string | null;
+    public_notice: string | null;
+    rating: number | null;
+    rating_count: number | null;
+    price_level: number | null;
+    opening_hours_json: string | null;
+    gmaps_types_json: string | null;
+  };
+  const shop = await env.DB.prepare(
+    `SELECT id, source, external_id, name, description, url, tel_no, fax_no,
+            address, lat, lng, last_modified_date, owner_name, notice,
+            public_notice, rating, rating_count, price_level,
+            opening_hours_json, gmaps_types_json
+     FROM shops WHERE id = ?1`,
+  ).bind(id).first<ShopDetailRow>();
+  if (!shop) {
+    throw new ApiError(404, "shop_not_found", `Shop ${id} was not found.`);
+  }
+
+  type AreaRow = { area: string };
+  type ServiceTypeRow = { service_type: string };
+  type CategoryRow = {
+    id: number;
+    name: string | null;
+    position: number;
+    defined: number | null;
+  };
+  type ProductDetailRow = {
+    id: number;
+    api_id: number | null;
+    category_id: number;
+    name: string | null;
+    position: number;
+    image_url: string | null;
+    image_thumbnail_url: string | null;
+  };
+  type VariationRow = {
+    id: number;
+    api_id: number | null;
+    product_id: number;
+    name: string | null;
+    price: number | null;
+    position: number;
+  };
+
+  const [areas, serviceTypes, categories, products, variations] = await Promise.all([
+    env.DB.prepare(
+      "SELECT area FROM shop_sent_areas WHERE shop_id = ?1 ORDER BY LENGTH(area) DESC, area",
+    ).bind(id).all<AreaRow>(),
+    env.DB.prepare(
+      "SELECT service_type FROM shop_service_types WHERE shop_id = ?1 ORDER BY service_type",
+    ).bind(id).all<ServiceTypeRow>(),
+    env.DB.prepare(
+      "SELECT id, name, position, defined FROM categories WHERE shop_id = ?1 ORDER BY position",
+    ).bind(id).all<CategoryRow>(),
+    env.DB.prepare(
+      `SELECT p.id, p.api_id, p.category_id, p.name, p.position,
+              p.image_url, p.image_thumbnail_url
+       FROM products p JOIN categories c ON c.id = p.category_id
+       WHERE c.shop_id = ?1 ORDER BY c.position, p.position`,
+    ).bind(id).all<ProductDetailRow>(),
+    env.DB.prepare(
+      `SELECT v.id, v.api_id, v.product_id, v.name, v.price, v.position
+       FROM variations v
+       JOIN products p ON p.id = v.product_id
+       JOIN categories c ON c.id = p.category_id
+       WHERE c.shop_id = ?1 ORDER BY v.product_id, v.position`,
+    ).bind(id).all<VariationRow>(),
+  ]);
+
+  const variationsByProduct = new Map<number, VariationRow[]>();
+  for (const variation of variations.results ?? []) {
+    const rows = variationsByProduct.get(variation.product_id) ?? [];
+    rows.push(variation);
+    variationsByProduct.set(variation.product_id, rows);
+  }
+  const productsByCategory = new Map<number, ProductDetailRow[]>();
+  for (const product of products.results ?? []) {
+    const rows = productsByCategory.get(product.category_id) ?? [];
+    rows.push(product);
+    productsByCategory.set(product.category_id, rows);
+  }
+
+  return jsonResponse({
+    data: {
+      id: shop.id,
+      source: shop.source,
+      external_id: shop.external_id,
+      name: shop.name,
+      description: shop.description,
+      url: shop.url,
+      tel_no: shop.tel_no,
+      fax_no: shop.fax_no,
+      address: shop.address,
+      lat: shop.lat,
+      lng: shop.lng,
+      last_modified_date: shop.last_modified_date,
+      owner_name: shop.owner_name,
+      notice: shop.notice,
+      public_notice: shop.public_notice,
+      rating: shop.rating,
+      rating_count: shop.rating_count,
+      price_level: shop.price_level,
+      opening_hours: parseJsonValue(shop.opening_hours_json),
+      types: parseStringArray(shop.gmaps_types_json),
+      delivery_areas: (areas.results ?? []).map((row) => row.area),
+      service_types: (serviceTypes.results ?? []).map((row) => row.service_type),
+      categories: (categories.results ?? []).map((category) => ({
+        id: category.id,
+        name: category.defined === 0 ? null : category.name,
+        position: category.position,
+        products: (productsByCategory.get(category.id) ?? []).map((product) => ({
+          id: product.id,
+          api_id: product.api_id,
+          name: product.name,
+          position: product.position,
+          image_url: absoluteDinbendonUrl(product.image_url),
+          image_thumbnail_url: absoluteDinbendonUrl(product.image_thumbnail_url),
+          variations: (variationsByProduct.get(product.id) ?? []).map((variation) => ({
+            id: variation.id,
+            api_id: variation.api_id,
+            name: variation.name,
+            price: variation.price,
+            position: variation.position,
+          })),
+        })),
+      })),
+      html_url: `/shop/${shop.id}`,
+      official_url: shop.source === "dinbendon"
+        ? `https://dinbendon.net/do/idine?shop=${shop.id}`
+        : null,
+    },
+  });
+}
+
+async function apiListProducts(env: Env, url: URL): Promise<Response> {
+  const keywordText = optionalParam(url, "keywords", 500) ?? optionalParam(url, "q", 500);
+  const keywords = keywordText
+    ? [...new Set(keywordText.split(/[,，]/).map((value) => value.trim()).filter(Boolean))]
+    : [];
+  if (keywords.length > 5 || keywords.some((keyword) => keyword.length > 100)) {
+    throw new ApiError(
+      400,
+      "invalid_parameter",
+      "keywords accepts at most 5 comma-separated values, each at most 100 characters.",
+    );
+  }
+
+  const area = optionalParam(url, "area");
+  const serviceType = optionalParam(url, "service_type");
+  const minPrice = priceParam(url, "min_price");
+  const maxPrice = priceParam(url, "max_price");
+  if (minPrice !== null && maxPrice !== null && minPrice > maxPrice) {
+    throw new ApiError(400, "invalid_parameter", "min_price must not exceed max_price.");
+  }
+  const sort = enumParam(
+    url,
+    "sort",
+    ["price_asc", "price_desc", "newest", "relevance"] as const,
+    "relevance",
+  )!;
+  const { limit, offset } = paginationParams(url);
+
+  const filters: string[] = [];
+  const bindings: unknown[] = [];
+  if (keywords.length) {
+    const clauses = keywords.map((keyword) => {
+      bindings.push(likePattern(keyword));
+      return `p.name LIKE ?${bindings.length} ESCAPE '\\'`;
+    });
+    filters.push(`(${clauses.join(" OR ")})`);
+  }
+  if (area) {
+    bindings.push(area);
+    filters.push(
+      `EXISTS (SELECT 1 FROM shop_sent_areas a WHERE a.shop_id = s.id AND a.area = ?${bindings.length})`,
+    );
+  }
+  if (serviceType) {
+    bindings.push(serviceType);
+    filters.push(
+      `EXISTS (SELECT 1 FROM shop_service_types t WHERE t.shop_id = s.id AND t.service_type = ?${bindings.length})`,
+    );
+  }
+  if (minPrice !== null) {
+    bindings.push(minPrice);
+    filters.push(`v.price >= ?${bindings.length}`);
+  }
+  if (maxPrice !== null) {
+    bindings.push(maxPrice);
+    filters.push(`v.price <= ?${bindings.length}`);
+  }
+  const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
+  const from = `
+    FROM products p
+    JOIN categories c ON c.id = p.category_id
+    JOIN shops s ON s.id = c.shop_id
+    LEFT JOIN variations v ON v.product_id = p.id
+  `;
+
+  const count = await env.DB.prepare(
+    `SELECT COUNT(*) AS n ${from} ${where}`,
+  ).bind(...bindings).first<{ n: number }>();
+  const total = count?.n ?? 0;
+
+  const orderBy = sort === "price_asc"
+    ? "(v.price IS NULL), v.price ASC, s.id ASC, p.id ASC, v.position ASC"
+    : sort === "price_desc"
+    ? "(v.price IS NULL), v.price DESC, s.id ASC, p.id ASC, v.position ASC"
+    : "s.last_modified_date DESC NULLS LAST, s.id DESC, c.position ASC, p.position ASC, v.position ASC";
+
+  const result = await env.DB.prepare(
+    `SELECT p.id AS product_id, p.api_id AS product_api_id,
+            v.id AS variation_id, v.api_id AS variation_api_id, v.name AS variation_name,
+            s.id AS shop_id, s.name AS shop_name, s.address, s.tel_no,
+            c.name AS category, p.name AS product, p.image_url,
+            p.image_thumbnail_url, v.price, s.lat, s.lng
+     ${from}
+     ${where}
+     ORDER BY ${orderBy}
+     LIMIT ?${bindings.length + 1} OFFSET ?${bindings.length + 2}`,
+  ).bind(...bindings, limit, offset).all<ProductRow>();
+
+  return jsonResponse({
+    data: (result.results ?? []).map(serializeProductRow),
+    pagination: paginationBody(limit, offset, total),
+  });
+}
+
+async function apiAsk(env: Env, url: URL): Promise<Response> {
+  const q = optionalParam(url, "q", 500);
+  if (!q) {
+    throw new ApiError(400, "missing_parameter", "q is required.");
+  }
+
+  const startedAt = Date.now();
+  let intent: ParsedIntent;
+  try {
+    intent = await parseIntent(env, q);
+  } catch {
+    throw new ApiError(
+      502,
+      "ai_parse_failed",
+      "The natural-language query could not be parsed. Try rephrasing it or use the structured endpoints.",
+    );
+  }
+  const parsedAt = Date.now();
+
+  let geo: Geocode | null = null;
+  let near: Near | null = null;
+  if (intent.near_landmark) {
+    geo = await geocode(env, intent.near_landmark);
+    if (geo) {
+      near = { lat: geo.lat, lng: geo.lng, radiusKm: PROXIMITY_RADIUS_KM };
+    }
+  }
+  const geocodedAt = Date.now();
+
+  const warnings: string[] = [];
+  if (intent.near_landmark && !geo) {
+    warnings.push(`Landmark "${intent.near_landmark}" could not be geocoded; proximity filtering was skipped.`);
+  }
+
+  let results: unknown[];
+  let nearbyGmapsShops: unknown[] | undefined;
+  if (intent.result_grain === "product") {
+    const rows = await runProductSearch(env.DB, intent, near);
+    results = rows.map(serializeProductRow);
+    if (near) {
+      const rawTokens = q.split(/[\s,]+/).filter((token) => /^[A-Za-z]{3,}$/.test(token));
+      const gmapsRows = await runShopSearch(env.DB, intent, near, {
+        sourceFilter: "gmaps",
+        limitOverride: 10,
+        extraKeywords: rawTokens,
+      });
+      nearbyGmapsShops = gmapsRows.map(serializeShopSummary);
+    }
+  } else {
+    const rows = await runShopSearch(env.DB, intent, near);
+    results = rows.map(serializeShopSummary);
+  }
+  const queriedAt = Date.now();
+
+  return jsonResponse(
+    {
+      data: {
+        query: q,
+        intent,
+        landmark: geo
+          ? {
+              query: intent.near_landmark,
+              display_name: geo.display_name,
+              lat: geo.lat,
+              lng: geo.lng,
+              radius_km: PROXIMITY_RADIUS_KM,
+            }
+          : null,
+        result_grain: intent.result_grain,
+        results,
+        ...(nearbyGmapsShops === undefined
+          ? {}
+          : { nearby_gmaps_shops: nearbyGmapsShops }),
+        warnings,
+        timings_ms: {
+          parse_intent: parsedAt - startedAt,
+          geocode: geocodedAt - parsedAt,
+          query: queriedAt - geocodedAt,
+          total: queriedAt - startedAt,
+        },
+      },
+    },
+    200,
+    "no-store",
+  );
+}
+
+async function handleApi(req: Request, env: Env, url: URL): Promise<Response> {
+  try {
+    if (req.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: API_CORS_HEADERS });
+    }
+    if (req.method !== "GET") {
+      return new Response(
+        JSON.stringify({
+          error: { code: "method_not_allowed", message: "Only GET and OPTIONS are supported." },
+        }),
+        {
+          status: 405,
+          headers: {
+            ...API_CORS_HEADERS,
+            "allow": "GET, OPTIONS",
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+          },
+        },
+      );
+    }
+
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+    if (path === "/api/v1/shops") return await apiListShops(env, url);
+    const shopMatch = path.match(/^\/api\/v1\/shops\/(\d+)$/);
+    if (shopMatch) return await apiGetShop(env, Number(shopMatch[1]));
+    if (path === "/api/v1/products") return await apiListProducts(env, url);
+    if (path === "/api/v1/ask") return await apiAsk(env, url);
+    if (path === "/api/v1/healthz") {
+      const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM shops")
+        .first<{ n: number }>();
+      return jsonResponse({ ok: true, shops: row?.n ?? 0 }, 200, "no-store");
+    }
+    throw new ApiError(404, "not_found", "API route not found.");
+  } catch (err) {
+    if (err instanceof ApiError) {
+      return apiErrorResponse(err.status, err.code, err.message);
+    }
+    console.error("[api] unhandled error", err);
+    return apiErrorResponse(500, "internal_error", "Internal server error.");
+  }
 }
 
 function notFound(): Response {
